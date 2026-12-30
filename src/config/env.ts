@@ -81,6 +81,12 @@ export const env = {
     apiKey: process.env.NOW_PAYMENTS_API ?? "",
     ipnSecret: process.env.NOW_PAYMENTS_IPN ?? "",
   },
+  // Chat assistant (Google Gemini). Without a key the chat is switched off.
+  // Never log or return the key.
+  gemini: {
+    apiKey: process.env.GEMINI_API_KEY ?? "",
+    model: process.env.GEMINI_MODEL || "gemini-3.5-flash-lite",
+  },
   paymentsLk: {
     secretKey: process.env.PAYMENTS_LK_SECRET_KEY || process.env.PAYMENTS_LK_SANDBOX || "",
     webhookSecret: process.env.PAYMENTS_LK_WEBHOOK_SECRET ?? "",

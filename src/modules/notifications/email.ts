@@ -10,10 +10,16 @@ import { env } from "@/config/env";
 // already uses for Stripe and S3, so there's nothing new to be blocked.
 const resend = env.resendApiKey ? new Resend(env.resendApiKey) : null;
 
-async function send(to: string, subject: string, html: string) {
+interface Attachment {
+  filename: string;
+  content: Buffer;
+}
+
+/** Resolves to whether an email was really sent (false when email isn't set up). */
+async function send(to: string, subject: string, html: string, attachments?: Attachment[]): Promise<boolean> {
   if (!resend) {
-    console.log(`[email:noop] to=${to} subject="${subject}"`);
-    return;
+    console.log(`[email:noop] to=${to} subject="${subject}"${attachments ? ` attachments=${attachments.map((a) => a.filename).join()}` : ""}`);
+    return false;
   }
 
   const { error } = await resend.emails.send({
@@ -21,6 +27,8 @@ async function send(to: string, subject: string, html: string) {
     to,
     subject,
     html,
+    // Resend wants the file as base64 text.
+    attachments: attachments?.map((a) => ({ filename: a.filename, content: a.content.toString("base64") })),
     // Sent "from" the verified mansello.com domain (required — you can't
     // send as @gmail.com through a third-party service, SPF/DKIM would
     // reject it), but replies still land in the real inbox that's actually
@@ -28,6 +36,7 @@ async function send(to: string, subject: string, html: string) {
     replyTo: env.emailReplyTo || undefined,
   });
   if (error) throw new Error(`Resend error: ${error.message}`);
+  return true;
 }
 
 // Every interpolated value is escaped — names come from public forms, and
@@ -41,11 +50,35 @@ function escapeHtml(value: string): string {
     .replace(/'/g, "&#39;");
 }
 
-export function sendBookingConfirmation(to: string, guestName: string, propertyName: string, checkIn: string, checkOut: string) {
+export interface BookingEmail {
+  reference: string;
+  guestName: string;
+  propertyName: string;
+  address: string;
+  checkIn: string;
+  checkOut: string;
+  guests: string;
+  total: string;
+}
+
+export function sendBookingConfirmation(to: string, booking: BookingEmail, invoice?: Attachment) {
+  const rows: [string, string][] = [
+    ["Booking reference", booking.reference],
+    ["Property", booking.propertyName],
+    ["Address", booking.address],
+    ["Check-in", booking.checkIn],
+    ["Check-out", booking.checkOut],
+    ["Guests", booking.guests],
+    ["Total paid", booking.total],
+  ];
+  const table = rows
+    .map(([label, value]) => `<tr><td style="padding:4px 16px 4px 0;color:#555">${label}</td><td style="padding:4px 0"><strong>${escapeHtml(value)}</strong></td></tr>`)
+    .join("");
   return send(
     to,
-    `Your booking at ${propertyName} is confirmed`,
-    `<p>Hi ${escapeHtml(guestName)},</p><p>Your stay at ${escapeHtml(propertyName)} from ${escapeHtml(checkIn)} to ${escapeHtml(checkOut)} is confirmed.</p>`
+    `Your booking at ${booking.propertyName} is confirmed`,
+    `<p>Hi ${escapeHtml(booking.guestName)},</p><p>Thank you, your booking is <strong>confirmed</strong>.</p><table style="border-collapse:collapse">${table}</table>${invoice ? "<p>Your invoice is attached as a PDF.</p>" : ""}<p>If you have a question or need to change something, just reply to this email.</p>`,
+    invoice ? [invoice] : undefined
   );
 }
 
@@ -64,6 +97,82 @@ export function sendLowStockAlert(to: string, productName: string, quantityOnHan
     to,
     `Low stock: ${productName}`,
     `<p>${escapeHtml(productName)} is down to ${quantityOnHand} units.</p>`
+  );
+}
+
+interface OrderEmail {
+  name: string;
+  link: string;
+}
+
+const itemList = (items: { name: string; quantity: number }[]) =>
+  `<ul>${items.map((i) => `<li>${escapeHtml(i.name)} × ${i.quantity}</li>`).join("")}</ul>`;
+
+const IMPORT_TAX = "<p>Import tax and customs duties are not included. If any apply, they are paid by the customer.</p>";
+
+/** A pay-on-delivery order was placed and is waiting for staff to confirm it. */
+export function sendOrderReceived(
+  to: string,
+  order: OrderEmail & { items: { name: string; quantity: number }[]; total: string; payBy: string }
+) {
+  return send(
+    to,
+    "We have received your Mansello order",
+    `<p>Hi ${escapeHtml(order.name)},</p><p>Thank you for your order. We will contact you to confirm it before we send it.</p>${itemList(order.items)}<p>To pay on delivery: <strong>${escapeHtml(order.total)}</strong> by ${escapeHtml(order.payBy)}.</p>${trackLink(order.link)}${IMPORT_TAX}`
+  );
+}
+
+const trackLink = (link: string) =>
+  `<p>Track your order: <a href="${escapeHtml(link)}">${escapeHtml(link)}</a></p>`;
+
+export function sendOrderConfirmed(
+  to: string,
+  order: OrderEmail & { items: { name: string; quantity: number }[]; total: string; payBy: string | null }
+) {
+  return send(
+    to,
+    "Your Mansello order is confirmed",
+    `<p>Hi ${escapeHtml(order.name)},</p><p>${order.payBy ? "Thank you." : "Thank you, we have received your payment."} Your order status is <strong>Confirmed</strong> and we are getting it ready.</p>${itemList(order.items)}<p>${order.payBy ? `To pay on delivery (${escapeHtml(order.payBy)})` : "Total paid"}: <strong>${escapeHtml(order.total)}</strong></p><p>Delivery usually takes 10–14 days after your order ships. We will email you when it does.</p>${trackLink(order.link)}${IMPORT_TAX}`
+  );
+}
+
+/** The tracking number was added or changed after the order shipped. */
+export function sendOrderTracking(to: string, order: OrderEmail & { carrier: string | null; trackingNumber: string }) {
+  return send(
+    to,
+    "Tracking number for your Mansello order",
+    `<p>Hi ${escapeHtml(order.name)},</p><p>Your tracking number is <strong>${escapeHtml(order.trackingNumber)}</strong>${order.carrier ? ` (${escapeHtml(order.carrier)})` : ""}.</p>${trackLink(order.link)}`
+  );
+}
+
+export function sendOrderDelivered(to: string, order: OrderEmail) {
+  return send(
+    to,
+    "Your Mansello order has been delivered",
+    `<p>Hi ${escapeHtml(order.name)},</p><p>Your order status is now <strong>Delivered</strong>. If anything is wrong with it, just reply to this email.</p>${trackLink(order.link)}`
+  );
+}
+
+export function sendOrderCancelled(to: string, order: OrderEmail & { paid: boolean }) {
+  return send(
+    to,
+    "Your Mansello order has been cancelled",
+    `<p>Hi ${escapeHtml(order.name)},</p><p>Your order has been <strong>cancelled</strong>${order.paid ? " and what you paid will be refunded" : ". Nothing was charged"}. If you have a question, just reply to this email.</p>${trackLink(order.link)}`
+  );
+}
+
+export function sendOrderShipped(
+  to: string,
+  order: { name: string; deliveryFrom: string; deliveryTo: string; carrier: string | null; trackingNumber: string | null; link: string }
+) {
+  const link = escapeHtml(order.link);
+  const tracking = order.trackingNumber
+    ? `<p>Tracking number: <strong>${escapeHtml(order.trackingNumber)}</strong>${order.carrier ? ` (${escapeHtml(order.carrier)})` : ""}</p>`
+    : "";
+  return send(
+    to,
+    "Your Mansello order is on its way",
+    `<p>Hi ${escapeHtml(order.name)},</p><p>Your order has shipped. We expect it to arrive between <strong>${escapeHtml(order.deliveryFrom)}</strong> and <strong>${escapeHtml(order.deliveryTo)}</strong>.</p>${tracking}<p>See your order: <a href="${link}">${link}</a></p>`
   );
 }
 

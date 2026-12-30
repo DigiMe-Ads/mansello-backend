@@ -14,7 +14,7 @@ import {
   verifyIpn,
   type IpnPayload,
 } from "./nowPayments";
-import { emailBookingConfirmed } from "./webhooks";
+import { emailBookingConfirmed } from "@/modules/bookings/confirmation";
 
 // NOWPayments IPN (webhook) and the hosted invoice's cancel link — see
 // nowPayments.ts. The IPN is the only thing that ever confirms a crypto

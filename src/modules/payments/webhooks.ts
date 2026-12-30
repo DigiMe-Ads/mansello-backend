@@ -5,43 +5,7 @@ import { asyncHandler } from "@/utils/asyncHandler";
 import { getStripeClient, getWebhookSecret } from "./stripeClients";
 import * as bookings from "@/modules/bookings/service";
 import * as orders from "@/modules/marketplace/orders/service";
-import { sendBookingConfirmation, sendLatePaymentRefund } from "@/modules/notifications/email";
-
-// An email failure must not fail the webhook: Stripe would retry, the retry
-// would find the booking already confirmed, and the email would never be sent
-// at all (BACKEND_SECURITY_AUDIT.md M3). Logged for follow-up instead.
-type BookingForEmail = Awaited<ReturnType<typeof bookings.getBooking>>;
-
-// Shared with the Payments.lk webhook (paymentsLkRoutes.ts).
-export async function emailBookingConfirmed(booking: BookingForEmail) {
-  if (!booking) return;
-  try {
-    await sendBookingConfirmation(
-      booking.guestEmail,
-      booking.guestName,
-      booking.property.name,
-      booking.checkIn.toISOString().slice(0, 10),
-      booking.checkOut.toISOString().slice(0, 10)
-    );
-  } catch (err) {
-    console.error(`Booking confirmation email failed for booking ${booking.id}:`, err);
-  }
-}
-
-export async function emailLatePaymentRefund(booking: BookingForEmail) {
-  if (!booking) return;
-  try {
-    await sendLatePaymentRefund(
-      booking.guestEmail,
-      booking.guestName,
-      booking.property.name,
-      booking.checkIn.toISOString().slice(0, 10),
-      booking.checkOut.toISOString().slice(0, 10)
-    );
-  } catch (err) {
-    console.error(`Late-payment refund email failed for booking ${booking.id}:`, err);
-  }
-}
+import { emailBookingConfirmed, emailLatePaymentRefund } from "@/modules/bookings/confirmation";
 
 async function sendConfirmationEmail(paymentIntentId: string) {
   await emailBookingConfirmed(await bookings.getBookingByPaymentIntent(paymentIntentId));

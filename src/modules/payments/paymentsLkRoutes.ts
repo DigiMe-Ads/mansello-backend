@@ -14,7 +14,7 @@ import * as orders from "@/modules/marketplace/orders/service";
 import { alertAdmin } from "@/modules/notifications/email";
 import { toCents, verifyCancelSignature } from "./paymentsLk";
 import { applyRefundEvent } from "./lkRefunds";
-import { emailBookingConfirmed, emailLatePaymentRefund } from "./webhooks";
+import { emailBookingConfirmed, emailLatePaymentRefund } from "@/modules/bookings/confirmation";
 
 // Payments.lk webhook and the hosted checkout's cancel link —
 // BACKEND_CHANGES_VARIANTS_CALENDAR_PAYMENTS_LK.md §3. The webhook is the

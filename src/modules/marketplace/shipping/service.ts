@@ -6,6 +6,10 @@ import { prisma } from "@/db/prisma";
 // "shipping is free". See BACKEND_CHANGES_SHIPPING_FLAT_BAND_PRICING.md.
 const FALLBACK_FLAT_FEE = 5;
 
+// "More than 3 items ships free" — counted in units, not cart lines. Keep in
+// sync with FREE_SHIPPING_MIN_ITEMS in the frontend's lib/marketplace-config.ts.
+export const FREE_SHIPPING_MIN_ITEMS = 4;
+
 export function listShippingRates() {
   return prisma.shippingRate.findMany({ orderBy: { fromKg: "asc" } });
 }
@@ -48,6 +52,7 @@ export async function replaceShippingRates(
 // line, the product's otherwise (BACKEND_CHANGES_VARIANTS_CALENDAR_PAYMENTS_LK.md §1).
 export async function computeShippingFee(lines: { weightKg: unknown; quantity: number }[]): Promise<number> {
   if (lines.length === 0) return 0;
+  if (lines.reduce((n, line) => n + line.quantity, 0) >= FREE_SHIPPING_MIN_ITEMS) return 0;
 
   const totalWeightKgRaw = lines.reduce((sum, line) => {
     // null/absent weightKg (a product created before this field existed) is

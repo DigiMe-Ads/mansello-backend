@@ -71,7 +71,7 @@ function toAdminShape<T extends { status: string; expiresAt: Date; token: string
 export async function createBookingInfoRequest(booking: {
   id: string;
   guestName: string;
-  guestEmail: string;
+  guestEmail: string | null;
   property: { name: string };
 }) {
   const template = await getGuestInfoTemplate();
@@ -85,7 +85,8 @@ export async function createBookingInfoRequest(booking: {
     },
   });
 
-  await sendGuestInfoRequest(booking.guestEmail, booking.guestName, booking.property.name, buildLink(row.token));
+  // Without an email address the admin shares the link by hand.
+  if (booking.guestEmail) await sendGuestInfoRequest(booking.guestEmail, booking.guestName, booking.property.name, buildLink(row.token));
 
   return toAdminShape(row);
 }

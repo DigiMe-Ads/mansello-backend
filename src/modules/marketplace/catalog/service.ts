@@ -6,6 +6,7 @@ import { ApiError } from "@/utils/ApiError";
 import { slugify } from "@/utils/slugify";
 import { hasVisibleText, sanitizeDescription } from "@/utils/richText";
 import {
+  DEFAULT_LOW_STOCK_THRESHOLD,
   VariantInput,
   applyStockDelta,
   assertDistinctVariants,
@@ -152,10 +153,21 @@ export async function deleteCategory(id: string) {
 // A top-level category's slug also matches its subcategories' products; a
 // subcategory's slug matches only its own (nesting is one level deep, so a
 // subcategory never has children of its own to match).
+/** What the public may see and order: active, and inside its listing window. */
+export function onSaleNow(now = new Date()): Prisma.ProductWhereInput {
+  return {
+    active: true,
+    AND: [
+      { OR: [{ listedFrom: null }, { listedFrom: { lte: now } }] },
+      { OR: [{ listedUntil: null }, { listedUntil: { gt: now } }] },
+    ],
+  };
+}
+
 export async function listProducts(categorySlug?: string, includeInactive = false) {
   const products = await prisma.product.findMany({
     where: {
-      ...(includeInactive ? {} : { active: true }),
+      ...(includeInactive ? {} : onSaleNow()),
       ...(categorySlug
         ? { category: { OR: [{ slug: categorySlug }, { parent: { slug: categorySlug } }] } }
         : {}),
@@ -171,7 +183,7 @@ export async function listProducts(categorySlug?: string, includeInactive = fals
 // anyone who has (or guesses) its id.
 export async function getProduct(id: string, includeInactive = false) {
   const product = await prisma.product.findFirst({
-    where: { id, ...(includeInactive ? {} : { active: true }) },
+    where: { id, ...(includeInactive ? {} : onSaleNow()) },
     include: { category: true, stockLevel: true, ...variantsInclude(includeInactive) },
   });
   if (!product) return null;
@@ -225,6 +237,19 @@ function assertDeliveryEstimate(d: DeliveryEstimateInput, current?: DeliveryEsti
   }
 }
 
+// Brand and listing window. An empty brand clears it.
+export interface ListingInput {
+  brand?: string | null;
+  listedFrom?: Date | null;
+  listedUntil?: Date | null;
+}
+
+function assertListingWindow(d: ListingInput, current?: ListingInput) {
+  const from = d.listedFrom !== undefined ? d.listedFrom : current?.listedFrom;
+  const until = d.listedUntil !== undefined ? d.listedUntil : current?.listedUntil;
+  if (from && until && until <= from) throw ApiError.badRequest("The listing must end after it starts");
+}
+
 // With `variants`, the product and every variation (each with its own stock)
 // are created in one transaction; the product-level initialStock /
 // lowStockThreshold / weightKg are ignored and priceUsd is the lowest
@@ -240,9 +265,11 @@ export async function createProduct(input: {
   lowStockThreshold?: number;
   weightKg?: number | null;
   variants?: VariantInput[];
-} & DeliveryEstimateInput) {
+  active?: boolean;
+} & DeliveryEstimateInput & ListingInput) {
   const description = cleanDescription(input.description);
   assertDeliveryEstimate(input);
+  assertListingWindow(input);
   const variants = input.variants ?? [];
 
   assertDistinctVariants(variants, input.sku);
@@ -262,6 +289,10 @@ export async function createProduct(input: {
       description,
       images: input.images,
       sku: input.sku,
+      brand: input.brand || null,
+      active: input.active ?? true,
+      listedFrom: input.listedFrom ?? null,
+      listedUntil: input.listedUntil ?? null,
       deliveryEstimateEnabled: input.deliveryEstimateEnabled ?? false,
       deliveryMinDays: input.deliveryMinDays ?? null,
       deliveryMaxDays: input.deliveryMaxDays ?? null,
@@ -276,7 +307,7 @@ export async function createProduct(input: {
           stockLevel: {
             create: {
               quantityOnHand: input.initialStock,
-              lowStockThreshold: input.lowStockThreshold ?? 5,
+              lowStockThreshold: input.lowStockThreshold ?? DEFAULT_LOW_STOCK_THRESHOLD,
             },
           },
         },
@@ -316,7 +347,7 @@ export async function updateProduct(
     active: boolean;
     weightKg: number | null;
   }> &
-    DeliveryEstimateInput
+    DeliveryEstimateInput & ListingInput
   // Same trust level as createProduct — categoryId isn't pre-validated
   // against Category here either; an unknown id surfaces as the FK
   // constraint rejecting the write, not a clean ApiError. Lets an admin
@@ -327,6 +358,8 @@ export async function updateProduct(
   const current = await prisma.product.findUnique({ where: { id } });
   if (!current) throw ApiError.notFound("Product not found");
   assertDeliveryEstimate(data, current);
+  assertListingWindow(data, current);
+  if (data.brand !== undefined) data.brand = data.brand || null;
   return prisma.product.update({ where: { id }, data });
 }
 
@@ -458,7 +491,7 @@ const reviewSelect = {
 } as const;
 
 async function assertPublicProduct(productId: string) {
-  const product = await prisma.product.findFirst({ where: { id: productId, active: true } });
+  const product = await prisma.product.findFirst({ where: { id: productId, ...onSaleNow() } });
   if (!product) throw ApiError.notFound("Product not found");
 }
 

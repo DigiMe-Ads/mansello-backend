@@ -5,6 +5,7 @@ import { runBookingExpiryJob } from "./bookingExpiry";
 import { runLowStockAlertJob } from "./lowStockAlert";
 import { runClickEventRetentionJob } from "./clickEventRetention";
 import { runOrderExpiryJob } from "./orderExpiry";
+import { runSupplierFeedJob } from "@/modules/suppliers/service";
 import { retryFailedLkRefunds } from "@/modules/payments/lkRefunds";
 
 export function startJobs() {
@@ -54,7 +55,12 @@ export function startJobs() {
       .catch((err) => console.error("Payments.lk refund retry job failed:", err));
   });
 
+  // Every 6 hours — prices and stock of products imported from supplier feeds.
+  cron.schedule("20 */6 * * *", () => {
+    runSupplierFeedJob().catch((err) => console.error("Supplier feed job failed:", err));
+  });
+
   console.log(
-    "Scheduled jobs started (airbnb sync, booking expiry, low-stock alert, click-event retention, order expiry, Payments.lk refund retry)"
+    "Scheduled jobs started (airbnb sync, booking expiry, low-stock alert, click-event retention, order expiry, Payments.lk refund retry, supplier feeds)"
   );
 }

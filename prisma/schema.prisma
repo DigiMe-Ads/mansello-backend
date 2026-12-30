@@ -299,10 +299,12 @@ model Booking {
   propertyId            String
   property              Property      @relation(fields: [propertyId], references: [id])
   guestName             String
-  guestEmail            String
+  guestEmail            String? // always set for online bookings; optional for one an admin records by hand
   guestPhone            String
   guestIdDocumentType   String?
   guestIdDocumentNumber String?
+  guestAddress          String? // billing address, one part per line — printed on the invoice
+  marketingOptIn        Boolean       @default(false) // ticked "email me with news and offers"
   checkIn               DateTime      @db.Date
   checkOut              DateTime      @db.Date
   guests                Int
@@ -342,6 +344,8 @@ model Booking {
   nowPaymentsPaymentId  String? // the payment that paid it
   cryptoPayCurrency     String? // coin the customer paid in, e.g. "usdttrc20"
   cryptoPayAmount       String? // amount of that coin actually received (string: crypto precision)
+  discountCode          String? // snapshot of the DiscountCode used
+  discountAmount        Decimal       @default(0) @db.Decimal(10, 2) // off accommodationPrice only (never city tax or transfer); already deducted from totalPrice
   createdAt             DateTime      @default(now())
   updatedAt             DateTime      @updatedAt
 
@@ -416,29 +420,37 @@ model Category {
 }
 
 model Product {
-  id                      String   @id @default(uuid())
+  id                      String    @id @default(uuid())
   categoryId              String
-  category                Category @relation(fields: [categoryId], references: [id])
+  category                Category  @relation(fields: [categoryId], references: [id])
   name                    String
   description             String // sanitized HTML subset (see utils/richText.ts) — or legacy plain text
-  priceUsd                Decimal  @db.Decimal(10, 2)
+  priceUsd                Decimal   @db.Decimal(10, 2)
   images                  String[]
-  sku                     String   @unique
-  active                  Boolean  @default(true)
-  weightKg                Decimal? @db.Decimal(10, 3) // kg per single unit; null/absent (e.g. a pre-existing product) treated as 0kg for shipping purposes
+  sku                     String    @unique
+  active                  Boolean   @default(true)
+  weightKg                Decimal?  @db.Decimal(10, 3) // kg per single unit; null/absent (e.g. a pre-existing product) treated as 0kg for shipping purposes
   // "Get it within X–Y days" on the storefront — shown only when enabled and
   // both bounds are set (see migration 20261020000000_marketplace_offers_stock).
-  deliveryEstimateEnabled Boolean  @default(false)
+  deliveryEstimateEnabled Boolean   @default(false)
   deliveryMinDays         Int?
   deliveryMaxDays         Int?
-  createdAt               DateTime @default(now())
-  updatedAt               DateTime @updatedAt
+  // Shown as a storefront filter. Free text, one spelling per brand.
+  brand                   String?   @db.VarChar(80)
+  // Time-based listing: outside this window the product is hidden from the
+  // shop and can't be ordered. Null = no limit on that side.
+  listedFrom              DateTime?
+  listedUntil             DateTime?
+  createdAt               DateTime  @default(now())
+  updatedAt               DateTime  @updatedAt
 
   stockLevel StockLevel? // product-level stock — only used while the product has no active variants
   orderItems OrderItem[]
   reviews    ProductReview[]
   variants   ProductVariant[]
   offers     ProductOffer[]
+
+  supplierItem SupplierItem? // set when imported from a supplier feed
 }
 
 // Time-limited % off a product (variantId null = every option of it) or one
@@ -533,7 +545,7 @@ model StockLevel {
   variantId         String?         @unique
   variant           ProductVariant? @relation(fields: [variantId], references: [id], onDelete: Cascade)
   quantityOnHand    Int             @default(0)
-  lowStockThreshold Int             @default(5)
+  lowStockThreshold Int             @default(2)
   updatedAt         DateTime        @updatedAt
 }
 
@@ -542,12 +554,16 @@ model Order {
   customerName          String
   customerPhone         String
   deliveryAddress       String
+  billingAddress        String? // only when it differs from deliveryAddress
+  marketingOptIn        Boolean     @default(false) // ticked "email me with news and offers"
   notes                 String?
   status                OrderStatus @default(pending)
   // "cod" survives as a historical value on pre-BACKEND_CHANGES_MARKETPLACE_PAYMENTS
   // rows only — every order created after that change is "card": checkout now
   // requires a successful Stripe PaymentIntent the same way a villa booking
-  // does, see stripePaymentIntentId below.
+  // does, see stripePaymentIntentId below. Since 2026-12 Sri Lankan customers
+  // can again choose "cod" or "card_on_delivery": those stay "pending" until
+  // staff confirm them, and paymentProvider holds the same value.
   paymentMethod         String      @default("card")
   stripePaymentIntentId String? // set once the order's PaymentIntent is created (before payment succeeds — mirrors Booking.stripePaymentIntentId, attached pre-payment so the webhook has something to match against)
   shippingFee           Decimal     @db.Decimal(10, 2)
@@ -572,10 +588,19 @@ model Order {
   refundedChargeAmount  Decimal?    @db.Decimal(12, 2) // total refunded so far per Payments.lk, in chargeCurrency — includes refunds made outside this backend
   paymentNote           String? // something an admin should look at, e.g. a refund made from the Payments.lk dashboard
   // NOWPayments (crypto) — see modules/payments/nowPayments.ts.
-  nowPaymentsInvoiceId  String?       @unique // latest invoice opened for it
+  nowPaymentsInvoiceId  String?     @unique // latest invoice opened for it
   nowPaymentsPaymentId  String? // the payment that paid it
   cryptoPayCurrency     String? // coin the customer paid in, e.g. "usdttrc20"
   cryptoPayAmount       String? // amount of that coin actually received (string: crypto precision)
+  customerEmail         String? // for the "your order has shipped" email
+  discountCode          String? // snapshot of the DiscountCode used
+  discountAmount        Decimal     @default(0) @db.Decimal(10, 2) // off the subtotal; total = subtotal - discountAmount + shippingFee
+  // Set when the order is marked shipped (default: 10–14 days later).
+  shippedAt             DateTime?
+  estimatedDeliveryFrom DateTime?   @db.Date
+  estimatedDeliveryTo   DateTime?   @db.Date
+  carrier               String?
+  trackingNumber        String?
   createdAt             DateTime    @default(now())
   updatedAt             DateTime    @updatedAt
 
@@ -786,4 +811,67 @@ model Guide {
   content     Json
   updatedAt   DateTime @updatedAt
   updatedById String?
+}
+
+// Codes a customer types at checkout, each valid for one or more of the
+// Italy apartment, the Sri Lanka villa and the marketplace. Uses are counted
+// from the paid orders/bookings that carry the code, so there's no counter
+// to drift. "fixed" amounts are in the currency of whatever is being paid.
+model DiscountCode {
+  id           String    @id @default(uuid())
+  code         String    @unique @db.VarChar(40) // stored upper-case
+  description  String?
+  discountType String // "percent" | "fixed"
+  value        Decimal   @db.Decimal(10, 2)
+  scopes       String[] // "italy" | "sri_lanka" | "marketplace"
+  minSpend     Decimal?  @db.Decimal(10, 2)
+  maxUses      Int?
+  startsAt     DateTime?
+  endsAt       DateTime?
+  active       Boolean   @default(true)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+}
+
+// A supplier's product list (CSV link or uploaded file) — modules/suppliers.
+model SupplierFeed {
+  id                 String    @id @default(uuid())
+  name               String    @db.VarChar(80)
+  url                String? // may contain an account key: super_admin only
+  currency           String    @default("EUR") @db.VarChar(3) // used when a row names none
+  markupPercent      Decimal   @default(0) @db.Decimal(6, 2)
+  markupUsd          Decimal   @default(0) @db.Decimal(10, 2)
+  stockWhenAvailable Int       @default(5) // when the feed gives no quantity
+  keywords           String? // comma separated; only rows matching one are kept
+  autoUpdate         Boolean   @default(true)
+  lastRowCount       Int       @default(0) // rows in the last good list, before keywords
+  lastUpdatedAt      DateTime?
+  lastResult         String?
+  lastError          String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  items SupplierItem[]
+}
+
+// Kept apart from Product, whose columns are public: this is the cost price.
+model SupplierItem {
+  id           String       @id @default(uuid())
+  feedId       String
+  feed         SupplierFeed @relation(fields: [feedId], references: [id], onDelete: Cascade)
+  ref          String       @db.VarChar(200) // the supplier's own product id
+  name         String
+  brand        String?
+  description  String?
+  price        Decimal      @db.Decimal(10, 2)
+  currency     String       @db.VarChar(3)
+  images       String[]
+  url          String?
+  available    Boolean      @default(true)
+  quantity     Int?
+  productId    String?      @unique
+  product      Product?     @relation(fields: [productId], references: [id], onDelete: SetNull)
+  appliedPrice Decimal?     @db.Decimal(10, 2) // supplier price the shop price was last worked out from
+
+  @@unique([feedId, ref])
 }

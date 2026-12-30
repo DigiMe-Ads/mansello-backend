@@ -35,6 +35,10 @@ import analyticsRoutes from "@/modules/analytics/routes";
 import testimonialsRoutes from "@/modules/testimonials/routes";
 import { propertyTransportRatesRoutes, adminTransportRatesRoutes } from "@/modules/transportRates/routes";
 import { publicRoutes as contentPublicRoutes, adminRoutes as contentAdminRoutes } from "@/modules/content/routes";
+import { publicRoutes as discountPublicRoutes, adminRoutes as discountAdminRoutes } from "@/modules/discounts/routes";
+import reportsRoutes from "@/modules/reports/routes";
+import supplierRoutes from "@/modules/suppliers/routes";
+import chatRoutes from "@/modules/chat/routes";
 import { publicRoutes as guidePublicRoutes, adminRoutes as guideAdminRoutes } from "@/modules/guides/routes";
 
 export function createApp() {
@@ -106,6 +110,11 @@ export function createApp() {
   app.use("/api/admin/properties", adminTransportRatesRoutes);
   app.use("/api/content", contentPublicRoutes);
   app.use("/api/admin/content", contentAdminRoutes);
+  app.use("/api/discount-codes", discountPublicRoutes);
+  app.use("/api/admin/discount-codes", discountAdminRoutes);
+  app.use("/api/admin/reports", reportsRoutes);
+  app.use("/api/admin/supplier-feeds", supplierRoutes);
+  app.use("/api/chat", chatRoutes);
   app.use("/api/guides", guidePublicRoutes);
   app.use("/api/admin/guides", guideAdminRoutes);
   app.use("/api/payments-lk/return", paymentsLkReturnRouter);

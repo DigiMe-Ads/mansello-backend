@@ -51,6 +51,24 @@ export const reviewLimiter = rateLimit({
   },
 });
 
+// "Apply" on a discount code — enough for typos, too few to guess codes.
+export const discountLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  limit: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "rate_limited", message: "Too many attempts — please wait a few minutes and try again." },
+});
+
+// Chat assistant — every message is a paid AI call.
+export const chatLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  limit: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "rate_limited", message: "You've sent a lot of messages — please wait a few minutes." },
+});
+
 // Public villa checkout — each attempt holds the dates and creates a Stripe
 // PaymentIntent. A real guest makes 1–3 attempts; 10 per 10 minutes leaves
 // room for retries without letting a script hold the calendar.

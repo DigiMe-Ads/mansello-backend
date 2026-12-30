@@ -6,6 +6,8 @@ import { StripeAccountRef } from "@/modules/payments/stripeClients";
 import { assertPropertyScope } from "@/middleware/auth";
 import { maskEmail } from "@/utils/redact";
 import { usesPaymentsLk } from "@/modules/payments/paymentsLk";
+import { emailBookingConfirmed } from "./confirmation";
+import { hasInvoice, invoiceFileName, renderInvoice } from "./invoice";
 
 // Guest starts checkout: creates a pending_payment hold (occupies the dates
 // immediately via the exclusion constraint) and a matching Stripe PaymentIntent.
@@ -26,6 +28,9 @@ export async function startBooking(req: Request, res: Response) {
     childrenUnder14: req.body.childrenUnder14,
     roomIds: req.body.roomIds,
     transportRequested: req.body.transportRequested,
+    discountCode: req.body.discountCode,
+    guestAddress: req.body.guestAddress,
+    marketingOptIn: req.body.marketingOptIn,
   });
 
   // Sri Lanka on Payments.lk (once switched over): a hosted checkout in LKR,
@@ -72,7 +77,8 @@ export async function createOfflineBooking(req: Request, res: Response) {
   const booking = await bookingService.createOfflineBooking({
     propertyId: req.body.propertyId,
     guestName: req.body.guestName,
-    guestEmail: req.body.guestEmail,
+    guestEmail: req.body.guestEmail || null,
+    guestAddress: req.body.guestAddress,
     guestPhone: req.body.guestPhone,
     guestIdDocumentType: req.body.guestIdDocumentType,
     guestIdDocumentNumber: req.body.guestIdDocumentNumber,
@@ -85,7 +91,24 @@ export async function createOfflineBooking(req: Request, res: Response) {
     transportRequested: req.body.transportRequested,
     totalPriceOverride: req.body.totalPriceOverride,
   });
-  res.status(201).json(booking);
+  // Sent with the invoice attached. The booking stands whether or not the
+  // email goes out; the admin is told which happened.
+  const invoiceEmailed = await emailBookingConfirmed(await bookingService.getBooking(booking.id));
+  res.status(201).json({ ...booking, invoiceEmailed });
+}
+
+// Admin: the booking's invoice as a PDF, built from the booking each time.
+export async function getInvoice(req: Request, res: Response) {
+  const booking = await bookingService.getBooking(req.params.id);
+  if (!booking) throw ApiError.notFound("Booking not found");
+  assertPropertyScope(req, booking.propertyId);
+  if (!hasInvoice(booking)) throw ApiError.badRequest("Only a confirmed booking has an invoice");
+  const pdf = await renderInvoice(booking);
+  res
+    .type("application/pdf")
+    .set("Content-Disposition", `attachment; filename="${invoiceFileName(booking)}"`)
+    .set("Cache-Control", "no-store")
+    .send(pdf);
 }
 
 // Public, unauthenticated — the booking confirmation page and the payment-
@@ -112,6 +135,8 @@ export async function getBooking(req: Request, res: Response) {
     accommodationPrice: booking.accommodationPrice,
     cityTax: booking.cityTax,
     transportPrice: booking.transportPrice,
+    discountCode: booking.discountCode,
+    discountAmount: booking.discountAmount,
     totalPrice: booking.totalPrice,
     // The exact amount the card is charged (LKR for Payments.lk), when it
     // differs from totalPrice's currency.
@@ -119,7 +144,7 @@ export async function getBooking(req: Request, res: Response) {
     chargeCurrency: booking.chargeCurrency,
     expiresAt: booking.expiresAt,
     createdAt: booking.createdAt,
-    guestEmail: maskEmail(booking.guestEmail),
+    guestEmail: booking.guestEmail ? maskEmail(booking.guestEmail) : null,
   });
 }
 

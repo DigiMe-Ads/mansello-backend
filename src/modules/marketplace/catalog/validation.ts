@@ -49,6 +49,13 @@ const deliveryFields = {
   deliveryMaxDays: deliveryDays,
 };
 
+const listingFields = {
+  brand: z.string().trim().max(80).nullable().optional(),
+  // null clears that end of the listing window.
+  listedFrom: z.coerce.date().nullable().optional(),
+  listedUntil: z.coerce.date().nullable().optional(),
+};
+
 // description is sanitized HTML (see utils/richText.ts) — length-checked
 // here, never rejected for containing markup.
 const MAX_DESCRIPTION = 10_000;
@@ -68,6 +75,7 @@ export const createProductSchema = z.object({
     // Present and non-empty = create the product with these variations.
     variants: z.array(variantBody).max(50).optional(),
     ...deliveryFields,
+    ...listingFields,
   })
   .refine((b) => (b.variants?.length ?? 0) > 0 || b.priceUsd !== undefined, {
     message: "priceUsd is required for a product without variations",
@@ -85,6 +93,7 @@ export const updateProductSchema = z.object({
     active: z.boolean().optional(),
     weightKg: z.coerce.number().min(0).max(1000).nullable().optional(),
     ...deliveryFields,
+    ...listingFields,
   }),
 });
 

@@ -1,3 +1,4 @@
+import { resolveDiscount } from "@/modules/discounts/service";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/db/prisma";
 import { env } from "@/config/env";
@@ -303,7 +304,9 @@ export async function computeBookingPrice(
 export interface CreatePendingBookingInput {
   propertyId: string;
   guestName: string;
-  guestEmail: string;
+  guestEmail: string | null;
+  guestAddress?: string;
+  marketingOptIn?: boolean;
   guestPhone: string;
   guestIdDocumentType?: string;
   guestIdDocumentNumber?: string;
@@ -314,6 +317,8 @@ export interface CreatePendingBookingInput {
   childrenUnder14?: number;
   roomIds?: string[];
   transportRequested?: boolean;
+  // Public checkout only — an offline booking has totalPriceOverride instead.
+  discountCode?: string;
 }
 
 // Creates the AvailabilityBlock row(s) for a booking inside its transaction
@@ -440,6 +445,16 @@ export async function createPendingBooking(input: CreatePendingBookingInput) {
     input.roomIds,
     input.transportRequested
   );
+  // Off the accommodation only: city tax is owed in full to the comune, and
+  // the transfer is a separate service.
+  const discount = input.discountCode
+    ? await resolveDiscount(
+        input.discountCode,
+        priced.property.slug === "the-nest-bologna" ? "italy" : "sri_lanka",
+        priced.accommodationPrice
+      )
+    : null;
+  const discountAmount = discount?.amount ?? 0;
   const expiresAt = new Date(Date.now() + env.bookingHoldMinutes * 60_000);
   const roomIds = priced.rooms.map((r) => r.id);
 
@@ -451,6 +466,8 @@ export async function createPendingBooking(input: CreatePendingBookingInput) {
           guestName: input.guestName,
           guestEmail: input.guestEmail,
           guestPhone: input.guestPhone,
+          guestAddress: input.guestAddress || null,
+          marketingOptIn: input.marketingOptIn ?? false,
           guestIdDocumentType: input.guestIdDocumentType,
           guestIdDocumentNumber: input.guestIdDocumentNumber,
           checkIn: input.checkIn,
@@ -462,7 +479,9 @@ export async function createPendingBooking(input: CreatePendingBookingInput) {
           cityTax: priced.cityTax,
           transportPrice: priced.transportPrice,
           childrenUnder14: input.childrenUnder14 ?? 0,
-          totalPrice: priced.totalPrice,
+          discountCode: discount?.code ?? null,
+          discountAmount,
+          totalPrice: priced.totalPrice - discountAmount,
           currency: priced.currency,
           status: "pending_payment",
           expiresAt,
@@ -539,6 +558,8 @@ export async function createOfflineBooking(
           guestName: input.guestName,
           guestEmail: input.guestEmail,
           guestPhone: input.guestPhone,
+          guestAddress: input.guestAddress || null,
+          marketingOptIn: input.marketingOptIn ?? false,
           guestIdDocumentType: input.guestIdDocumentType,
           guestIdDocumentNumber: input.guestIdDocumentNumber,
           checkIn: input.checkIn,

@@ -18,7 +18,7 @@ export interface VariantInput {
   images?: string[];
 }
 
-const DEFAULT_LOW_STOCK_THRESHOLD = 5;
+export const DEFAULT_LOW_STOCK_THRESHOLD = 2;
 
 // Interactive transactions here make several sequential round trips to the
 // database (Supabase, far from Railway); Prisma's 5s default was too short

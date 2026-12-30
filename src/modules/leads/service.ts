@@ -33,7 +33,7 @@ async function assertLinkableBooking(input: { bookingId?: string; propertyId?: s
     booking &&
     (!input.propertyId || booking.propertyId === input.propertyId) &&
     (booking.status === "pending_payment" || booking.status === "confirmed") &&
-    booking.guestEmail.trim().toLowerCase() === input.contactEmail.trim().toLowerCase();
+    booking.guestEmail?.trim().toLowerCase() === input.contactEmail.trim().toLowerCase();
   if (!valid) throw ApiError.badRequest("This transfer request doesn't match a current booking");
 }
 

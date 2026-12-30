@@ -32,6 +32,12 @@ router.post(
   validate(offlineBookingSchema),
   asyncHandler(controller.createOfflineBooking)
 );
+router.get(
+  "/:id/invoice",
+  requireAuth,
+  requireRole("super_admin", "villa_manager"),
+  asyncHandler(controller.getInvoice)
+);
 router.post(
   "/:id/cancel",
   requireAuth,

@@ -1,3 +1,14 @@
+import { onSaleNow } from "@/modules/marketplace/catalog/service";
+import { resolveDiscount } from "@/modules/discounts/service";
+import {
+  alertAdmin,
+  sendOrderCancelled,
+  sendOrderConfirmed,
+  sendOrderDelivered,
+  sendOrderReceived,
+  sendOrderShipped,
+  sendOrderTracking,
+} from "@/modules/notifications/email";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/db/prisma";
 import { ApiError } from "@/utils/ApiError";
@@ -27,6 +38,65 @@ function lineName(item: { productNameSnapshot: string; variantNameSnapshot?: str
   return item.variantNameSnapshot ? `${item.productNameSnapshot} (${item.variantNameSnapshot})` : item.productNameSnapshot;
 }
 
+// --- Customer emails -------------------------------------------------------------
+
+type OrderWithItems = Prisma.OrderGetPayload<{ include: { items: true } }>;
+
+const orderLink = (id: string) => `${env.publicSiteUrl}/sri-lanka/marketplace/order/${id}`;
+
+const PAY_ON_DELIVERY: Record<string, string> = { cod: "cash", card_on_delivery: "card" };
+
+// "LKR 9,010.40 ($30.00)" when the order has a rupee amount, else "$30.00".
+function totalText(order: { total: Prisma.Decimal; chargeAmount: Prisma.Decimal | null; chargeCurrency: string | null }) {
+  const usd = `$${Number(order.total).toFixed(2)}`;
+  if (!order.chargeAmount || !order.chargeCurrency) return usd;
+  const local = Number(order.chargeAmount).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return `${order.chargeCurrency.toUpperCase()} ${local} (${usd})`;
+}
+
+// Best effort: the order moves on whether or not the email goes out.
+function emailCustomer(order: OrderWithItems, kind: "received" | "confirmed" | "shipped" | "tracking" | "delivered" | "cancelled") {
+  const to = order.customerEmail;
+  if (!to) return;
+  const base = { name: order.customerName, link: orderLink(order.id) };
+  const items = order.items.map((i) => ({ name: lineName(i), quantity: i.quantity }));
+  const payBy = PAY_ON_DELIVERY[order.paymentMethod] ?? null;
+  const sent = () => {
+    switch (kind) {
+      case "received":
+        return sendOrderReceived(to, { ...base, items, total: totalText(order), payBy: payBy ?? "card" });
+      case "confirmed":
+        return sendOrderConfirmed(to, { ...base, items, total: totalText(order), payBy });
+      case "shipped":
+        return sendOrderShipped(to, {
+          ...base,
+          deliveryFrom: dayText(order.estimatedDeliveryFrom!),
+          deliveryTo: dayText(order.estimatedDeliveryTo!),
+          carrier: order.carrier,
+          trackingNumber: order.trackingNumber,
+        });
+      case "tracking":
+        return sendOrderTracking(to, { ...base, carrier: order.carrier, trackingNumber: order.trackingNumber! });
+      case "delivered":
+        return sendOrderDelivered(to, base);
+      case "cancelled":
+        return sendOrderCancelled(to, { ...base, paid: !payBy });
+    }
+  };
+  sent().catch((err) => console.error(`Order email (${kind}) failed for order ${order.id}:`, err));
+}
+
+// The customer's tracking link works while the order is on its way and for a
+// while after it is finished.
+const LINK_DAYS_AFTER_FINISHED = 30;
+const LINK_DAYS_MAX = 180;
+
+export function trackingLinkExpired(order: { status: string; createdAt: Date; updatedAt: Date }, now = Date.now()) {
+  const days = (d: Date) => (now - d.getTime()) / (24 * 60 * 60 * 1000);
+  const finished = ["delivered", "cancelled", "returned"].includes(order.status);
+  return finished ? days(order.updatedAt) > LINK_DAYS_AFTER_FINISHED : days(order.createdAt) > LINK_DAYS_MAX;
+}
+
 // Guest checkout: price snapshot taken now, stock is NOT touched yet
 // (decremented at `confirmed` — see confirmOrder below) so browsing an
 // abandoned cart never ties up inventory.
@@ -38,13 +108,23 @@ function lineName(item: { productNameSnapshot: string; variantNameSnapshot?: str
 export async function createOrder(input: {
   customerName: string;
   customerPhone: string;
+  customerEmail?: string;
+  discountCode?: string;
   deliveryAddress: string;
+  billingAddress?: string;
+  marketingOptIn?: boolean;
+  paymentMethod?: "card" | "cod" | "card_on_delivery";
   notes?: string;
   items: OrderItemInput[];
 }) {
+  const paymentMethod = input.paymentMethod ?? "card";
+  // The country is the address's last line (see the checkout page).
+  if (paymentMethod !== "card" && !/(^|\n)\s*sri lanka\s*$/i.test(input.deliveryAddress)) {
+    throw ApiError.badRequest("Paying on delivery is only available in Sri Lanka");
+  }
   const productIds = [...new Set(input.items.map((i) => i.productId))];
   const products = await prisma.product.findMany({
-    where: { id: { in: productIds }, active: true },
+    where: { id: { in: productIds }, ...onSaleNow() },
     include: { stockLevel: true, variants: { include: { stockLevel: true } } },
   });
   if (products.length !== productIds.length) {
@@ -99,7 +179,10 @@ export async function createOrder(input: {
   // client-supplied value); see
   // BACKEND_CHANGES_PRICING_DISCOUNTS_SHIPPING.md §4.
   const shippingFee = await computeShippingFee(lines.map((l) => ({ weightKg: l.weightKg, quantity: l.line.quantity })));
-  const total = subtotal + shippingFee;
+  // Off the goods only, after any offer prices; never off shipping.
+  const discount = input.discountCode ? await resolveDiscount(input.discountCode, "marketplace", subtotal) : null;
+  const discountAmount = discount?.amount ?? 0;
+  const total = Math.round((subtotal - discountAmount + shippingFee) * 100) / 100;
 
   const priorAbuseCount = await prisma.order.count({
     where: { customerPhone: input.customerPhone, status: { in: ["cancelled", "returned"] } },
@@ -109,9 +192,16 @@ export async function createOrder(input: {
     data: {
       customerName: input.customerName,
       customerPhone: input.customerPhone,
+      customerEmail: input.customerEmail,
+      discountCode: discount?.code ?? null,
+      discountAmount,
       deliveryAddress: input.deliveryAddress,
       notes: input.notes,
-      paymentMethod: "card",
+      billingAddress: input.billingAddress || null,
+      marketingOptIn: input.marketingOptIn ?? false,
+      paymentMethod,
+      // Nothing is charged online, so no processor may ever try to refund it.
+      ...(paymentMethod === "card" ? {} : { paymentProvider: paymentMethod }),
       shippingFee,
       subtotal,
       total,
@@ -120,6 +210,24 @@ export async function createOrder(input: {
     },
     include: { items: true },
   });
+}
+
+// A pay-on-delivery order: fixes the rupee amount to collect, then waits as
+// "pending" (no stock taken) until staff have called the customer and
+// confirmed it. The caller cancels the order if this throws.
+export async function placeOnDeliveryOrder(orderId: string) {
+  const { total } = await prisma.order.findUniqueOrThrow({ where: { id: orderId } });
+  const order = await prisma.order.update({
+    where: { id: orderId },
+    data: await lkrCharge(Number(total)),
+    include: { items: true },
+  });
+  emailCustomer(order, "received");
+  void alertAdmin(`New order to confirm (pay by ${PAY_ON_DELIVERY[order.paymentMethod]} on delivery)`, [
+    `${order.customerName}, ${order.customerPhone}: ${totalText(order)}.`,
+    "Call the customer, then confirm or cancel it under Orders in the admin.",
+  ]);
+  return order;
 }
 
 // Mirrors modules/bookings/service.ts's attachPaymentIntent/getBookingByPaymentIntent
@@ -209,10 +317,12 @@ export async function confirmOrder(orderId: string) {
   const order = await prisma.order.findUniqueOrThrow({ where: { id: orderId }, include: { items: true } });
   if (order.status !== "pending") throw ApiError.badRequest("Only pending orders can be confirmed");
 
-  return prisma.$transaction(async (tx) => {
+  const confirmed = await prisma.$transaction(async (tx) => {
     await takeStock(tx, order.items);
-    return tx.order.update({ where: { id: orderId }, data: { status: "confirmed" } });
+    return tx.order.update({ where: { id: orderId }, data: { status: "confirmed" }, include: { items: true } });
   });
+  emailCustomer(confirmed, "confirmed");
+  return confirmed;
 }
 
 // Called from the Stripe webhook (payment_intent.succeeded) — mirrors
@@ -263,6 +373,7 @@ async function fulfilPaidOrder(orderId: string): Promise<PaidOrderOutcome> {
       await takeStock(tx, order.items);
       return true;
     });
+    if (done) emailCustomer(order, "confirmed");
     return done ? "confirmed" : "nothing_to_do";
   } catch (err) {
     if (!(err instanceof ApiError)) throw err;
@@ -270,6 +381,7 @@ async function fulfilPaidOrder(orderId: string): Promise<PaidOrderOutcome> {
   }
 
   await prisma.order.updateMany({ where: { id: order.id, status: "pending" }, data: { status: "cancelled" } });
+  emailCustomer(order, "cancelled");
   if (order.paymentProvider === "nowpayments") {
     await recordManualCryptoRefund("order", order.id, Number(order.total), "usd", "out of stock when the payment arrived");
     return "refunded";
@@ -331,7 +443,46 @@ const VALID_TRANSITIONS: Record<string, string[]> = {
   delivered: ["returned"],
 };
 
-export async function updateOrderStatus(orderId: string, nextStatus: string) {
+// --- Shipping ------------------------------------------------------------------
+
+export interface ShippingDetails {
+  carrier?: string | null;
+  trackingNumber?: string | null;
+  estimatedDeliveryFrom?: Date;
+  estimatedDeliveryTo?: Date;
+}
+
+// Delivery window shown once an order ships, unless the admin picks dates.
+const DELIVERY_MIN_DAYS = 10;
+const DELIVERY_MAX_DAYS = 14;
+
+function daysFromToday(days: number) {
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Colombo" }).format(new Date());
+  return new Date(Date.parse(`${today}T00:00:00Z`) + days * 24 * 60 * 60 * 1000);
+}
+
+function assertDeliveryDates(from: Date, to: Date) {
+  if (to < from) throw ApiError.badRequest("The latest delivery date can't be before the earliest");
+}
+
+const dayText = (d: Date) =>
+  d.toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
+
+export async function updateShipping(orderId: string, details: ShippingDetails) {
+  const order = await prisma.order.findUnique({ where: { id: orderId } });
+  if (!order) throw ApiError.notFound("Order not found");
+  if (!order.shippedAt) throw ApiError.badRequest("Mark the order as shipped first");
+  const from = details.estimatedDeliveryFrom ?? order.estimatedDeliveryFrom;
+  const to = details.estimatedDeliveryTo ?? order.estimatedDeliveryTo;
+  if (from && to) assertDeliveryDates(from, to);
+  const updated = await prisma.order.update({ where: { id: orderId }, data: details, include: { items: true } });
+  if (updated.trackingNumber && updated.trackingNumber !== order.trackingNumber && updated.status === "shipped") {
+    emailCustomer(updated, "tracking");
+  }
+  return updated;
+}
+
+export async function updateOrderStatus(orderId: string, nextStatus: string, shipping: ShippingDetails = {}) {
   const order = await prisma.order.findUniqueOrThrow({ where: { id: orderId }, include: { items: true } });
 
   if (nextStatus === "confirmed") return confirmOrder(orderId);
@@ -345,10 +496,24 @@ export async function updateOrderStatus(orderId: string, nextStatus: string) {
   const shouldRestock =
     ["cancelled", "returned"].includes(nextStatus) && order.status !== "pending";
 
+  let shippedData = {};
+  if (nextStatus === "shipped") {
+    const estimatedDeliveryFrom = shipping.estimatedDeliveryFrom ?? daysFromToday(DELIVERY_MIN_DAYS);
+    const estimatedDeliveryTo = shipping.estimatedDeliveryTo ?? daysFromToday(DELIVERY_MAX_DAYS);
+    assertDeliveryDates(estimatedDeliveryFrom, estimatedDeliveryTo);
+    shippedData = {
+      shippedAt: new Date(),
+      estimatedDeliveryFrom,
+      estimatedDeliveryTo,
+      carrier: shipping.carrier || null,
+      trackingNumber: shipping.trackingNumber || null,
+    };
+  }
+
   const updated = await prisma.$transaction(async (tx) => {
     const flipped = await tx.order.updateMany({
       where: { id: orderId, status: order.status },
-      data: { status: nextStatus as never },
+      data: { status: nextStatus as never, ...shippedData },
     });
     if (flipped.count === 0) throw ApiError.conflict("This order was changed by someone else — reload and try again");
     if (shouldRestock) {
@@ -365,6 +530,10 @@ export async function updateOrderStatus(orderId: string, nextStatus: string) {
     }
     return tx.order.findUniqueOrThrow({ where: { id: orderId }, include: { items: true } });
   });
+
+  if (nextStatus === "shipped" || nextStatus === "delivered") emailCustomer(updated, nextStatus);
+  // Never for an abandoned card checkout, which nobody finished.
+  if (nextStatus === "cancelled" && (order.status !== "pending" || order.paymentMethod !== "card")) emailCustomer(updated, "cancelled");
 
   // Money side, after the status change has committed:
   // - a never-paid (pending) order being cancelled → make its PaymentIntent
@@ -444,7 +613,9 @@ export async function expireStalePendingOrders(olderThanHours = 24) {
 export async function startCryptoCheckout(orderId: string) {
   const order = await prisma.order.findUnique({ where: { id: orderId }, include: { items: true } });
   if (!order) throw ApiError.notFound("Order not found");
-  if (order.status !== "pending") throw ApiError.badRequest("This order is no longer waiting for payment.");
+  if (order.status !== "pending" || order.paymentMethod !== "card") {
+    throw ApiError.badRequest("This order is no longer waiting for payment.");
+  }
 
   const units = order.items.reduce((n, i) => n + i.quantity, 0);
   const invoice = await createInvoice({

@@ -2,6 +2,7 @@ import { Request, Response } from "express";
 import { ApiError } from "@/utils/ApiError";
 import * as paymentService from "@/modules/payments/service";
 import * as service from "./service";
+import { orderWasPaid } from "@/modules/reports/service";
 import { firstName, maskPhone } from "@/utils/redact";
 import { retrieveCheckout, usesPaymentsLk } from "@/modules/payments/paymentsLk";
 
@@ -19,6 +20,16 @@ const MARKETPLACE_CURRENCY = "usd";
 // Stock is NOT touched here — see createOrder's own comment.
 export async function createOrder(req: Request, res: Response) {
   const order = await service.createOrder(req.body);
+
+  if (order.paymentMethod !== "card") {
+    try {
+      const placed = await service.placeOnDeliveryOrder(order.id);
+      return res.status(201).json({ order: placed, checkoutUrl: null, clientSecret: null });
+    } catch (err) {
+      await service.releaseUnpaidOrder(order.id);
+      throw err;
+    }
+  }
 
   // After the Sri Lanka cutover: a Payments.lk hosted checkout in LKR, and the
   // frontend redirects to checkoutUrl. Until then: Stripe, unchanged.
@@ -69,9 +80,15 @@ export async function listOrders(req: Request, res: Response) {
 export async function getOrder(req: Request, res: Response) {
   const order = await service.getOrder(req.params.id);
   if (!order) throw ApiError.notFound("Order not found");
+  if (service.trackingLinkExpired(order)) {
+    throw ApiError.gone("This tracking link has expired. Please contact us if you need help with your order.");
+  }
   res.json({
     id: order.id,
     status: order.status,
+    paymentMethod: order.paymentMethod,
+    // Tells a cancelled, refunded order apart from a checkout nobody paid.
+    wasPaid: order.status !== "cancelled" || orderWasPaid(order),
     createdAt: order.createdAt,
     items: order.items.map((i) => ({
       id: i.id,
@@ -86,11 +103,18 @@ export async function getOrder(req: Request, res: Response) {
       lineTotal: i.lineTotal,
     })),
     subtotal: order.subtotal,
+    discountCode: order.discountCode,
+    discountAmount: order.discountAmount,
     shippingFee: order.shippingFee,
     total: order.total,
     // The exact amount the card is charged (LKR for Payments.lk).
     chargeAmount: order.chargeAmount,
     chargeCurrency: order.chargeCurrency,
+    shippedAt: order.shippedAt,
+    estimatedDeliveryFrom: order.estimatedDeliveryFrom,
+    estimatedDeliveryTo: order.estimatedDeliveryTo,
+    carrier: order.carrier,
+    trackingNumber: order.trackingNumber,
     customerName: firstName(order.customerName),
     customerPhone: maskPhone(order.customerPhone),
   });
@@ -127,7 +151,8 @@ export async function updateOrderStatus(req: Request, res: Response) {
     if (outcome !== "confirmed") throw ApiError.conflict(`Could not confirm this order (${outcome})`);
     return res.json(await service.getOrder(before.id));
   }
-  if (nextStatus === "confirmed" && before.status === "pending") {
+  // A pay-on-delivery order is confirmed by staff, after calling the customer.
+  if (nextStatus === "confirmed" && before.status === "pending" && before.paymentMethod === "card") {
     if (!before.stripePaymentIntentId) {
       throw ApiError.badRequest("This order has no PaymentIntent yet — nothing to confirm");
     }
@@ -137,5 +162,11 @@ export async function updateOrderStatus(req: Request, res: Response) {
     }
   }
 
-  res.json(await service.updateOrderStatus(req.params.id, nextStatus));
+  const { status: _status, ...shipping } = req.body;
+  res.json(await service.updateOrderStatus(req.params.id, nextStatus, shipping));
+}
+
+// Corrects the courier, tracking number or delivery dates after shipping.
+export async function updateShipping(req: Request, res: Response) {
+  res.json(await service.updateShipping(req.params.id, req.body));
 }

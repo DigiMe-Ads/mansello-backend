@@ -12,7 +12,15 @@ export const createOrderSchema = z.object({
   body: z.object({
     customerName: z.string().trim().min(1).max(120),
     customerPhone: z.string().trim().min(3).max(40),
+    customerEmail: z.string().trim().email().max(200).optional(),
+    // Checked and priced by the server (modules/discounts).
+    discountCode: z.string().trim().max(40).optional(),
     deliveryAddress: z.string().trim().min(1).max(500),
+    // Only when it differs from the delivery address.
+    billingAddress: z.string().trim().max(500).optional(),
+    marketingOptIn: z.boolean().optional(),
+    // The two on-delivery methods are for Sri Lankan addresses only.
+    paymentMethod: z.enum(["card", "cod", "card_on_delivery"]).optional(),
     notes: z.string().trim().max(1000).optional(),
     items: z
       .array(
@@ -35,8 +43,20 @@ export const createOrderSchema = z.object({
   }),
 });
 
+const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).transform((v) => new Date(`${v}T00:00:00Z`));
+const shippingDetails = {
+  carrier: z.string().trim().max(80).nullable().optional(),
+  trackingNumber: z.string().trim().max(120).nullable().optional(),
+  estimatedDeliveryFrom: day.optional(),
+  estimatedDeliveryTo: day.optional(),
+};
+
+export const updateShippingSchema = z.object({ body: z.object(shippingDetails) });
+
 export const updateOrderStatusSchema = z.object({
   body: z.object({
+    // Used only when marking the order shipped.
+    ...shippingDetails,
     status: z.enum(["confirmed", "packed", "shipped", "delivered", "cancelled", "returned"]),
   }),
 });
