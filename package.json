@@ -32,7 +32,7 @@
     "morgan": "^1.10.0",
     "multer": "^2.2.0",
     "node-cron": "^3.0.3",
-    "node-ical": "^0.20.1",
+    "node-ical": "0.20.0",
     "pdfkit": "^0.21.0",
     "prisma": "^5.22.0",
     "resend": "^6.19.0",
@@ -60,5 +60,10 @@
     "tsc-alias": "^1.9.1",
     "tsx": "^4.19.1",
     "typescript": "^5.6.2"
+  },
+  "overrides": {
+    "node-ical": {
+      "axios": "^1.7.7"
+    }
   }
 }
